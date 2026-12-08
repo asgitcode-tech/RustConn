@@ -164,6 +164,18 @@ impl AutomationSession {
     /// Creates a new automation session from pre-resolved expect rules
     ///
     /// Rules should already have variable substitution applied to their responses.
+    /// Opens every rule's anti-repeat latch so the reconnected session's
+    /// prompt is treated as a new occurrence, not a redraw of the old one.
+    /// Called on reconnect: the same prompt will appear again, and without
+    /// this the latch would block the rule from re-firing.
+    pub(crate) fn clear_latch(&self) {
+        if let Ok(mut state) = self.state.try_borrow_mut() {
+            for answered in state.answered.values_mut() {
+                answered.line = None;
+            }
+        }
+    }
+
     pub(crate) fn new(terminal: Terminal, rules: Vec<PreparedExpectRule>) -> Self {
         tracing::info!("AutomationSession: Created with {} rules", rules.len());
         for rule in &rules {

@@ -454,11 +454,14 @@ impl TerminalNotebook {
             info.reconnected_at = Some(chrono::Utc::now());
         }
 
-        // The automation session is deliberately NOT removed here: it holds a
-        // reference to the same terminal widget, its poll timer keeps running,
-        // and when the reconnected process prints its prompt the rules match
-        // again. Removing it would silence every expect rule until the next
-        // full connect.
+        // The automation session survives the reconnect: it holds a reference
+        // to the same terminal widget and its poll timer keeps running. But
+        // the anti-repeat latch must open — the same prompt reappearing after
+        // a reconnect would otherwise be blocked by it, so the rule would
+        // never fire on the reconnected session.
+        if let Some(session) = self.automation_sessions.borrow().get(&session_id) {
+            session.clear_latch();
+        }
 
         // Remove stale highlight rules (will be re-applied by the caller)
         self.session_highlight_rules
