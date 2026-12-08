@@ -490,6 +490,7 @@ impl ExpectEngine {
         // plain text — the same text the Pattern Tester shows.
         let stripped = crate::session::strip_ansi_escapes(line);
         let trimmed = stripped.trim();
+        tracing::debug!(line_len = line.len(), stripped_len = stripped.len(), stripped = %stripped, "match_line: stripped content");
         self.rules
             .iter()
             .filter(|r| r.rule.enabled)

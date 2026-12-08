@@ -454,10 +454,11 @@ impl TerminalNotebook {
             info.reconnected_at = Some(chrono::Utc::now());
         }
 
-        // Remove stale automation session. The reconnect caller re-arms it with
-        // `reattach_automation` right before the spawn, after any key unlock and
-        // password re-resolution; nothing else re-creates it.
-        self.automation_sessions.borrow_mut().remove(&session_id);
+        // The automation session is deliberately NOT removed here: it holds a
+        // reference to the same terminal widget, its poll timer keeps running,
+        // and when the reconnected process prints its prompt the rules match
+        // again. Removing it would silence every expect rule until the next
+        // full connect.
 
         // Remove stale highlight rules (will be re-applied by the caller)
         self.session_highlight_rules
