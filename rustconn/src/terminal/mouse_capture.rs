@@ -193,7 +193,10 @@ impl MouseCaptureFilter {
         let params = std::str::from_utf8(&sequence[3..sequence.len() - 1]).unwrap_or("");
         let mut kept: Vec<String> = Vec::new();
         for param in params.split(';') {
-            let is_mouse = param
+            // Sub-parameters after a `:` refine the mode (`1007:2`); the mode
+            // number itself is the part before the first colon.
+            let mode_id = param.split(':').next().unwrap_or("");
+            let is_mouse = mode_id
                 .parse::<u32>()
                 .is_ok_and(|mode| MOUSE_MODES.contains(&mode));
             if !is_mouse {
@@ -339,6 +342,19 @@ mod tests {
         // must reach VTE, or the tail arrives as plain text.
         set_enabled(false);
         assert_eq!(f.push(b"00h after"), b"\x1b[?1000h after".to_vec());
+    }
+
+    #[test]
+    fn strips_colon_subparameter_forms() {
+        set_enabled(true);
+        let mut f = filter();
+        // Some toolchains refine modes with `:` sub-parameters (`1007:2`);
+        // the mode number is still the part before the colon.
+        assert_eq!(f.push(b"\x1b[?1007:2h"), b"");
+        assert_eq!(f.push(b"\x1b[?1002:3;1006h"), b"");
+        // A non-mouse mode with sub-parameters survives whole.
+        assert_eq!(f.push(b"\x1b[?1049:1h"), b"\x1b[?1049:1h".to_vec());
+        set_enabled(false);
     }
 
     #[test]
