@@ -234,6 +234,14 @@ impl TerminalNotebook {
                 // is exactly where the raw chunk used to leak it.
                 let filtered = osc52_filter.push(&chunk, &mut sink).to_vec();
                 let filtered = mouse_filter.push(&filtered);
+                if mouse_filter.stripped_mouse_last()
+                    && let Some(terminal) = &live_terminal
+                {
+                    // The program on this stream asked for the mouse: the
+                    // wheel is forwarded to it as SGR scroll events while the
+                    // switch strips capture (mouse_capture's wheel handler).
+                    mouse_capture::note_wants_mouse(terminal);
+                }
                 if let Some(terminal) = &live_terminal {
                     // A chunk can filter to nothing while the filter holds back
                     // the start of a sequence (a lone `ESC`, an OSC string that

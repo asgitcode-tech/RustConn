@@ -29,7 +29,14 @@
 //! dropped, so a hand-crafted stream can only ever lose its mouse capture,
 //! never its text.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
+
+use gtk4::glib::WeakRef;
+use gtk4::prelude::*;
+use gtk4::{EventControllerMotion, EventControllerScroll, EventControllerScrollFlags};
+use vte4::prelude::*;
+use vte4::Terminal;
 
 thread_local! {
     /// Whether mouse-capture requests are stripped. Mirrors
@@ -38,6 +45,11 @@ thread_local! {
     /// running (an application that has already captured keeps its capture
     /// until it resets the mode or prints it again).
     static ENABLED: Cell<bool> = const { Cell::new(false) };
+
+    /// Terminals whose program has asked for the mouse (a mouse DECSET
+    /// crossed the filter): their wheel is forwarded as SGR scroll events
+    /// while the switch strips capture.
+    static WANTS_MOUSE: RefCell<Vec<WeakRef<Terminal>>> = const { RefCell::new(Vec::new()) };
 }
 
 /// Records whether mouse-capture requests are stripped.
@@ -70,6 +82,103 @@ const MOUSE_MODES: &[u32] = &[9, 1000, 1001, 1002, 1003, 1005, 1006, 1007, 1015,
 /// lists of unrelated modes while bounding the hold-back buffer.
 const MAX_CSI_BYTES: usize = 128;
 
+/// Records that this terminal's program has asked for the mouse.
+pub(crate) fn note_wants_mouse(terminal: &Terminal) {
+    WANTS_MOUSE.with(|list| {
+        let mut list = list.borrow_mut();
+        let known = list
+            .iter()
+            .any(|weak| weak.upgrade().as_ref() == Some(terminal));
+        if !known {
+            list.push(terminal.downgrade());
+        }
+        // Entries for dead terminals are dropped by `wants_mouse`.
+    });
+}
+
+/// Whether this terminal's program has asked for the mouse.
+fn wants_mouse(terminal: &Terminal) -> bool {
+    WANTS_MOUSE.with(|list| {
+        {
+            let mut list = list.borrow_mut();
+            list.retain(|weak| weak.upgrade().is_some());
+        }
+        list.borrow()
+            .iter()
+            .any(|weak| weak.upgrade().as_ref() == Some(terminal))
+    })
+}
+
+/// Forwards the scroll wheel to the program as SGR mouse scroll events.
+///
+/// Attached once per terminal at creation, next to the link handler. Active
+/// only while [`set_enabled`] is on, and only when the view has no local
+/// scrollback to scroll (the alternate screen): there the wheel would
+/// otherwise do nothing, because the program's own capture request was
+/// stripped and the alternate-scroll translation is switched off with it.
+///
+/// The program asked for the mouse and was silently refused — a DECSET has no
+/// acknowledgment — so it still parses mouse events: the wheel reaches it as
+/// an SGR scroll (`CSI < 64/65 ; col ; row M`) and its view scrolls again,
+/// while drags, clicks and scrolling of real scrollback stay with the
+/// terminal.
+pub(crate) fn setup_wheel_forwarding(terminal: &Terminal) {
+    // Legacy wheel buttons (4 up, 5 down) — plain gestures, like the link
+    // handler's click gesture, so they fire whatever scroll-event form the
+    // platform delivers.
+    for (button, up) in [(4u32, true), (5u32, false)] {
+        let term = terminal.clone();
+        let gesture = gtk4::GestureClick::new();
+        gesture.set_button(button);
+        gesture.set_propagation_phase(gtk4::PropagationPhase::Capture);
+        gesture.connect_pressed(move |gesture, _n_press, x, y| {
+            if !enabled() {
+                return;
+            }
+            // With scrollback in the view, the wheel scrolls it locally and
+            // the program sees nothing — the ordinary terminal behaviour.
+            let Some(adjustment) = term.vadjustment() else {
+                return;
+            };
+            if adjustment.upper() > adjustment.page_size() + f64::EPSILON {
+                return;
+            }
+            // The program asked for the mouse, so it parses mouse events.
+            if !wants_mouse(&term) {
+                return;
+            }
+            let (columns, rows) = (i64::from(term.column_count()), i64::from(term.row_count()));
+            if columns <= 0 || rows <= 0 {
+                return;
+            }
+            let cell_width = f64::from(term.width()) / columns as f64;
+            let cell_height = f64::from(term.height()) / rows as f64;
+            let col = if cell_width > 0.0 {
+                ((x / cell_width).floor() as i64 + 1).clamp(1, columns)
+            } else {
+                1
+            };
+            let row = if cell_height > 0.0 {
+                ((y / cell_height).floor() as i64 + 1).clamp(1, rows)
+            } else {
+                1
+            };
+            let sequence = wheel_sgr(up, col, row);
+            term.feed_child(sequence.as_bytes());
+            // The event was consumed by the forwarding: VTE's own click
+            // handling must not treat it as a selection start.
+            gesture.set_state(gtk4::EventSequenceState::Claimed);
+        });
+        terminal.add_controller(gesture);
+    }
+}
+
+/// The SGR mouse scroll press for one wheel step, at a 1-based cell.
+fn wheel_sgr(up: bool, col: i64, row: i64) -> String {
+    let button = if up { 64 } else { 65 };
+    format!("\x1b[<{button};{col};{row}M")
+}
+
 /// Removes mouse-capture `DECSET` sequences from one PTY output stream.
 #[derive(Default)]
 pub struct MouseCaptureFilter {
@@ -80,6 +189,9 @@ pub struct MouseCaptureFilter {
     state: Scan,
     /// The bytes of a not-yet-terminated sequence, `ESC [ …` or a lone `ESC`.
     pending: Vec<u8>,
+    /// Whether the most recent [`push`](Self::push) removed or switched off a
+    /// mouse mode: the program on this stream has asked for the mouse.
+    stripped_mouse: Cell<bool>,
 }
 
 #[derive(Default, PartialEq)]
@@ -96,6 +208,7 @@ impl MouseCaptureFilter {
     /// never split: a `CSI` held across a chunk boundary is emitted whole
     /// when its final byte arrives in a later one.
     pub fn push(&mut self, chunk: &[u8]) -> Vec<u8> {
+        self.stripped_mouse.set(false);
         if !enabled() {
             // The switch flipped off while a sequence sat half-collected: its
             // held bytes are text VTE must still see, so they go out ahead of
@@ -158,7 +271,7 @@ impl MouseCaptureFilter {
                         if (0x40..=0x7e).contains(&byte) {
                             // The final byte: the sequence is complete.
                             let sequence = std::mem::take(&mut self.pending);
-                            out.extend_from_slice(&Self::filtered(&sequence));
+                            out.extend_from_slice(&self.filtered(&sequence));
                             self.state = Scan::PassThrough;
                         } else if self.pending.len() > MAX_CSI_BYTES {
                             // No final byte in sight: pass it through
@@ -181,7 +294,7 @@ impl MouseCaptureFilter {
     /// `DECRST` (`… l`): resetting a mode the filter let through, or that the
     /// program enabled before the switch was turned on, must still land —
     /// passes through unchanged.
-    fn filtered(sequence: &[u8]) -> Vec<u8> {
+    fn filtered(&self, sequence: &[u8]) -> Vec<u8> {
         debug_assert!(
             !sequence.is_empty()
                 && sequence
@@ -200,22 +313,43 @@ impl MouseCaptureFilter {
         }
         let params = std::str::from_utf8(&sequence[3..sequence.len() - 1]).unwrap_or("");
         let mut kept: Vec<String> = Vec::new();
+        let mut disable_1007 = false;
         for param in params.split(';') {
             let is_mouse = param
                 .parse::<u32>()
                 .is_ok_and(|mode| MOUSE_MODES.contains(&mode));
-            if !is_mouse {
+            if is_mouse && Self::mode_id_eq(param, "1007") {
+                // 1007 (alternate scroll) defaults on in VTE: dropping its
+                // enable would leave the wheel sending arrow keys, so it is
+                // switched off explicitly instead.
+                disable_1007 = true;
+                self.stripped_mouse.set(true);
+            } else if !is_mouse {
                 kept.push(param.to_string());
             }
         }
-        if kept.is_empty() {
-            return Vec::new();
+        let mut out = Vec::new();
+        if disable_1007 {
+            out.extend_from_slice(b"\x1b[?1007l");
         }
-        let mut out = Vec::with_capacity(kept.join(";").len() + 4);
-        out.extend_from_slice(b"\x1b[?");
-        out.extend_from_slice(kept.join(";").as_bytes());
-        out.push(final_byte);
+        if !kept.is_empty() {
+            out.extend_from_slice(b"\x1b[?");
+            out.extend_from_slice(kept.join(";").as_bytes());
+            out.push(final_byte);
+        }
         out
+    }
+
+    /// Whether the most recent [`push`](Self::push) removed or switched off a
+    /// mouse mode.
+    pub(crate) fn stripped_mouse_last(&self) -> bool {
+        self.stripped_mouse.get()
+    }
+
+    /// Whether a DECSET parameter is this mode number (colon sub-parameters
+    /// after it refine the mode and count as the mode).
+    fn mode_id_eq(param: &str, mode: &str) -> bool {
+        param.split(':').next() == Some(mode)
     }
 }
 
@@ -252,13 +386,23 @@ mod tests {
         ] {
             let mut f = filter();
             let sequence = format!("\x1b[?{mode}h");
-            assert_eq!(
-                f.push(sequence.as_bytes()),
-                b"",
-                "mode {mode} must be stripped"
-            );
+            let stripped = f.push(sequence.as_bytes());
+            if mode == "1007" {
+                // Alternate scroll defaults on in VTE: the enable is switched
+                // off explicitly instead of dropped.
+                assert_eq!(stripped, b"\x1b[?1007l".to_vec(), "mode {mode}");
+            } else {
+                assert_eq!(stripped, b"", "mode {mode} must be stripped");
+            }
         }
         set_enabled(false);
+    }
+
+    /// The wheel is forwarded to the program as an SGR mouse scroll press.
+    #[test]
+    fn wheel_sgr_builds_sgr_scroll_presses() {
+        assert_eq!(super::wheel_sgr(true, 1, 1), "\x1b[<64;1;1M");
+        assert_eq!(super::wheel_sgr(false, 12, 5), "\x1b[<65;12;5M");
     }
 
     #[test]

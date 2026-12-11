@@ -358,6 +358,11 @@ impl TerminalNotebook {
         // terminal between a tab, a split pane and a detached window keeps it.
         super::link_open::setup_link_opening(&terminal);
 
+        // Wheel forwarding for programs whose mouse capture the filter strips:
+        // the wheel scrolls their view as SGR mouse events instead of doing
+        // nothing. Installed once at creation like the link handler above.
+        super::mouse_capture::setup_wheel_forwarding(&terminal);
+
         // A terminal that takes the focus before it is realized keeps an
         // unfocused input method in VTE: no dead keys, IBus or Fcitx on
         // Wayland. Installed once here, it follows the widget like the link
